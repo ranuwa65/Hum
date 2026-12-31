@@ -1,0 +1,172 @@
+name: Stream Facebook Live (Manual Control)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            xvfb \
+            x11vnc \
+            novnc \
+            websockify \
+            pulseaudio \
+            fluxbox \
+            curl \
+            wget \
+            unzip \
+            fonts-dejavu-core
+
+          # Install Google Chrome
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb
+          sudo apt-get install -y /tmp/chrome.deb || sudo apt-get -f install -y
+          rm -f /tmp/chrome.deb
+
+          # Install cloudflared
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+
+          # Install ngrok safely (never fail the workflow if ngrok download fails)
+          if wget -q https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -O /tmp/ngrok.tgz \
+            && tar -xzf /tmp/ngrok.tgz -C /tmp \
+            && [ -f /tmp/ngrok ]; then
+            sudo mv /tmp/ngrok /usr/local/bin/ngrok
+            sudo chmod +x /usr/local/bin/ngrok
+            echo "[OK]: ngrok installed"
+          else
+            echo "[WARN]: ngrok skipped (download/extract failed), using cloudflared."
+          fi
+          rm -f /tmp/ngrok.tgz
+
+      - name: Start Virtual Display, noVNC Manual Control & Stream
+        env:
+          FB_KEY: ${{ secrets.FB_KEY }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FB_KEY:-}" ]; then
+            echo "[FATAL]: FB_KEY secret is empty."
+            exit 1
+          fi
+
+          # 1. Virtual Display (1280x720) & Window Manager
+          Xvfb :99 -screen 0 1280x720x24 > /tmp/xvfb.log 2>&1 &
+          export DISPLAY=:99
+          sleep 2
+          fluxbox > /tmp/fluxbox.log 2>&1 &
+
+          # 2. PulseAudio Virtual Speaker
+          pulseaudio --start --exit-idle-time=-1 --log-target=syslog || true
+          pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
+          pactl set-default-sink virtual_speaker || true
+          pactl set-default-source virtual_speaker.monitor || true
+          pactl set-sink-mute virtual_speaker 0 || true
+          pactl set-sink-volume virtual_speaker 100% || true
+
+          # 3. Start x11vnc (no password for quick phone access) + noVNC
+          x11vnc -display :99 -nopw -rfbport 5900 -forever -shared -bg -quiet > /tmp/x11vnc.log 2>&1 || true
+          websockify --web=/usr/share/novnc/ 127.0.0.1:6080 localhost:5900 > /tmp/novnc.log 2>&1 &
+          sleep 2
+
+          # Verify local noVNC is serving HTTP 200
+          curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html && echo "[OK]: Local noVNC ready on 127.0.0.1:6080"
+
+          # 4. Tunnel Setup (ngrok if token & binary exist, else cloudflared URL printed immediately)
+          PUBLIC_URL=""
+
+          if [ -n "${NGROK_AUTHTOKEN:-}" ] && command -v ngrok >/dev/null 2>&1; then
+            ngrok config add-authtoken "${NGROK_AUTHTOKEN}" > /dev/null 2>&1 || true
+            ngrok http 127.0.0.1:6080 --log=stdout > /tmp/ngrok.log 2>&1 &
+            for i in $(seq 1 20); do
+              PUBLIC_URL=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE 'https://[a-zA-Z0-9.-]+\.ngrok(-free)?\.app' | head -n 1 || true)
+              if [ -n "$PUBLIC_URL" ]; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+
+          if [ -z "$PUBLIC_URL" ]; then
+            cloudflared tunnel --url http://127.0.0.1:6080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
+            for i in $(seq 1 30); do
+              PUBLIC_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+              if [ -n "$PUBLIC_URL" ] && grep -q "Registered tunnel connection" /tmp/cf.log; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+
+          echo "================================================================"
+          if [ -n "$PUBLIC_URL" ]; then
+            echo ">>> MANUAL CONTROL LINK (OPEN ON PHONE) <<<"
+            echo "${PUBLIC_URL}/vnc.html"
+            echo ">>> Wait ~15-30s if DNS says NXDOMAIN, then refresh <<<"
+          else
+            echo "[WARN]: No tunnel URL found in log."
+            tail -n 25 /tmp/cf.log || true
+            if [ -f /tmp/ngrok.log ]; then
+              tail -n 25 /tmp/ngrok.log || true
+            fi
+          fi
+          echo "================================================================"
+
+          # 5. Open Google Chrome to Facebook Live target
+          TARGET_URL="https://www.facebook.com/61582753613414/videos/1203780598797202/?rdid=yvASyvRChntCyasX#"
+          google-chrome \
+            --no-sandbox \
+            --disable-setuid-sandbox \
+            --disable-dev-shm-usage \
+            --disable-gpu \
+            --autoplay-policy=no-user-gesture-required \
+            --window-size=1280,720 \
+            --window-position=0,0 \
+            --start-maximized \
+            "${TARGET_URL}" > /tmp/chrome.log 2>&1 &
+
+          # Wait 3 minutes (180s) for manual login, unmute, play & fullscreen
+          for sec in $(seq 180 -15 15); do
+            echo "[MANUAL CONTROL]: ${sec}s remaining to log in & set fullscreen..."
+            sleep 15
+          done
+
+          # 6. Start FFmpeg RTMP Loop (1280x720 @ 20fps)
+          CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
+          export RTMP_URL="rtmps://live-api-s.facebook.com:443/rtmp/${CLEAN_KEY}"
+          export PULSE_LATENCY_MSEC=60
+
+          while true; do
+            ffmpeg -y \
+              -fflags +nobuffer \
+              -thread_queue_size 512 \
+              -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 20 -video_size 1280x720 -i :99.0 \
+              -thread_queue_size 512 \
+              -f pulse -i virtual_speaker.monitor \
+              -filter_complex "\
+              [0:v]fps=20,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
+              [1:a]aresample=44100:async=1:min_comp=0.01:first_pts=0,asetpts=PTS-STARTPTS[a]" \
+              -map "[v]" -map "[a]" \
+              -r 20 \
+              -fps_mode cfr \
+              -threads 0 \
+              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 3000k \
+              -max_muxing_queue_size 4096 \
+              -c:a aac -b:a 128k -ar 44100 -ac 2 \
+              -rtmp_live live \
+              -flvflags no_duration_filesize \
+              -f flv "${RTMP_URL}" || true
+            WAIT_SEC=$((3 + RANDOM % 4))
+            echo "Stream ended or dropped, reconnecting in ${WAIT_SEC}s..."
+            sleep "${WAIT_SEC}"
+          done
